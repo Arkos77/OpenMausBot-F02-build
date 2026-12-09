@@ -1,0 +1,248 @@
+diff --git a/server/group-goal-run.test.ts b/server/group-goal-run.test.ts
+index ddab1ec..298c803 100644
+--- a/server/group-goal-run.test.ts
++++ b/server/group-goal-run.test.ts
+@@ -126,7 +126,7 @@ const envelope = (decision: Record<string, string>) =>
+ const settled = (replyText: string): GoalStepResult => ({ ran: true, replyText, outcome: "settled" });
+ 
+ /** Drives the real loop with scripted steps; a step that runs counts one turn, as a claimed member turn does. */
+-function goalRun(options: { solo?: boolean; members?: Array<{ id: string; name: string }>; steps: Array<GoalStepResult | ((call: number) => GoalStepResult)>; cancelAfter?: number }) {
++function goalRun(options: { solo?: boolean; members?: Array<{ id: string; name: string }>; steps: Array<GoalStepResult | ((call: number) => GoalStepResult)>; cancelAfter?: number; checkCompletion?: () => Promise<string | null> }) {
+   const members = options.members ?? [{ id: "solo-id", name: "Solo" }];
+   const run = { goal: "Get every test passing", turnCount: 0, maxTurns: GROUP_GOAL_MAX_TURNS, finished: false };
+   const calls: Array<{ bot: string; coordinator: boolean; instructions: string }> = [];
+@@ -152,6 +152,7 @@ function goalRun(options: { solo?: boolean; members?: Array<{ id: string; name:
+       run.finished = true;
+       finished.push({ status, detail });
+     },
++    ...(options.checkCompletion ? { checkCompletion: options.checkCompletion } : {}),
+     progress: (detail) => progress.push(detail),
+     note: () => {},
+   });
+@@ -435,3 +436,29 @@ describe("parseGroupGoalDecision still refuses contradictory or quoted decisions
+     ).toEqual({ status: "continue", next: "Scout", instruction: "Verify" });
+   });
+ });
++
++describe("native completion evidence", () => {
++  it("refuses false completion, asks once, then accepts actual evidence", async () => {
++    let checks = 0;
++    const goal = goalRun({ solo: true, steps: [settled(envelope({status:"completed", detail:"Done."}))],
++      checkCompletion: async () => ++checks === 1 ? "Livraison absente." : null });
++    await goal.done;
++    expect(goal.calls).toHaveLength(2);
++    expect(goal.calls[1]!.instructions).toContain("Clôture refusée");
++    expect(goal.finished).toEqual([{status:"completed", detail:"Done."}]);
++  });
++  it("blocks repeated false completion without an endless loop", async () => {
++    const goal = goalRun({ solo: true, steps: [settled(envelope({status:"completed", detail:"Done."}))],
++      checkCompletion: async () => "Livraison absente." });
++    await goal.done;
++    expect(goal.calls).toHaveLength(2);
++    expect(goal.finished).toEqual([{status:"blocked", detail:"Réception non démontrée : Livraison absente."}]);
++  });
++  it("keeps a genuine human-input decision intact", async () => {
++    const goal = goalRun({ solo: true, steps: [settled(envelope({status:"needs-input", detail:"Permission needed."}))],
++      checkCompletion: async () => { throw new Error("Must not check a human gate"); } });
++    await goal.done;
++    expect(goal.calls).toHaveLength(1);
++    expect(goal.finished).toEqual([{status:"needs-input", detail:"Permission needed."}]);
++  });
++});
+diff --git a/server/group-goal-run.ts b/server/group-goal-run.ts
+index 4cb017c..c38345b 100644
+--- a/server/group-goal-run.ts
++++ b/server/group-goal-run.ts
+@@ -286,6 +286,8 @@ export interface GoalRunDeps<Bot extends GoalRunMember> {
+   current(botId: string): Bot | undefined;
+   /** One member turn; a step counts against the run's turns once its member is claimed. */
+   step(bot: Bot, coordinator: boolean, instructions: string): Promise<GoalStepResult>;
++  /** Optional native completion evidence, independent of the model declaration. */
++  checkCompletion?(): Promise<string | null>;
+   finish(status: GoalRunEnd, detail: string, text?: ServerText): void;
+   progress(detail: string, text?: ServerText): void;
+   /** An activity row in the conversation, from the coordinator. */
+@@ -318,6 +320,7 @@ export async function runGoalRun<Bot extends GoalRunMember>(deps: GoalRunDeps<Bo
+   let coordinatorNote: string | undefined;
+   let waitExhaustions = 0;
+   let controlMisses = 0;
++  let completionRejections = 0;
+   while (!deps.cancelled() && run.turnCount < run.maxTurns) {
+     const coordinatorTurn = run.turnCount + 1;
+     const note = coordinatorNote;
+@@ -375,6 +378,20 @@ export async function runGoalRun<Bot extends GoalRunMember>(deps: GoalRunDeps<Bo
+       continue;
+     }
+     controlMisses = 0;
++    if (decision.status === "completed" && deps.checkCompletion) {
++      const missing = await deps.checkCompletion().catch(() => "Contrôle de réception indisponible.");
++      if (deps.cancelled()) return;
++      if (missing) {
++        completionRejections += 1;
++        if (completionRejections >= 2 || run.turnCount >= run.maxTurns) {
++          deps.finish("blocked", "Réception non démontrée : " + missing);
++          return;
++        }
++        coordinatorNote = "Clôture refusée : " + missing + " Termine uniquement la livraison manquante. Ne répète aucun lot ou envoi déjà accepté. Respecte les autorisations existantes.";
++        deps.progress(coordinatorNote);
++        continue;
++      }
++    }
+     if (decision.status !== "continue") {
+       deps.finish(decision.status, decision.detail);
+       return;
+diff --git a/server/host/one-on-one-goals.ts b/server/host/one-on-one-goals.ts
+index 0262347..2baf831 100644
+--- a/server/host/one-on-one-goals.ts
++++ b/server/host/one-on-one-goals.ts
+@@ -29,6 +29,7 @@ export interface OneOnOneGoalDeps {
+     onSettled: (outcome: HostTurnResult) => void;
+   }): Promise<unknown>;
+   isUnattended(botId: string, threadId: string): boolean;
++  completionEvidence?(threadId: string, requestId: string, goal: string): Promise<string | null>;
+ }
+ 
+ export interface OneOnOneGoalStart {
+@@ -195,6 +196,7 @@ export function createOneOnOneGoals(deps: OneOnOneGoalDeps) {
+       cancelled: () => goal.cancelled,
+       current: (id) => store.bot(id) ?? undefined,
+       step: (member, _coordinator, instructions) => step(goal, threadId, request, member, instructions),
++      ...(deps.completionEvidence ? { checkCompletion: () => deps.completionEvidence!(threadId, request.id, text) } : {}),
+       finish: (status, detail, text) => finish(threadId, goal, status, detail, text),
+       progress: (detail, text) => deps.cards.progress(threadId, goal.run, detail, text),
+       note: (line) => store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name: line, ok: false } }),
+diff --git a/server/index.ts b/server/index.ts
+index 511c9cf..183b930 100644
+--- a/server/index.ts
++++ b/server/index.ts
+@@ -233,6 +233,7 @@ import type { GroupGoalRunStatus } from "../shared/group-goal-run.ts";
+ import { createGoalTurns } from "./host/goal-turns.ts";
+ import { createGoalCards, type LiveGoalRun } from "./host/goal-cards.ts";
+ import { createOneOnOneGoals } from "./host/one-on-one-goals.ts";
++import { goalDeliveryEvidence } from "./host/goal-delivery.ts";
+ 
+ import { BUILT_IN_DRIVERS } from "./drivers/builtIn.ts";
+ import { openCodeProviderKeysAllowed, setOpenCodeProviderKeyPolicy } from "./drivers/acp/opencode-go.ts";
+@@ -3495,6 +3496,7 @@ const goalTurns = createGoalTurns({ retireProviderTurn });
+ const goalCards = createGoalCards({ store, routines: () => routines, notify, routineSourceOwner, routineSourceThread });
+ const oneOnOneGoals = createOneOnOneGoals({
+   store, cards: goalCards, turns: goalTurns, canStart: (botId, threadId) => canAdmitDirectTurn(botId, threadId) && !threadsAwaitingTeammates().has(threadId), startTurn, isUnattended,
++  completionEvidence: (threadId, requestId, goal) => goalDeliveryEvidence(goal, store.activePath(threadId), requestId, ATTACHMENTS_DIR),
+ }); const checkWork = createCheckWork({ bot: (botId) => store.bot(botId) ?? undefined, messages: (threadId) => store.activePath(threadId), post: (threadId, line) => void store.appendMessage(threadId, { role: "bot", kind: "activity", tool: { name: line.ref ? line.name : `notice: ${line.name}`, ok: line.ok, input: line.input, output: line.output }, ...(line.round ? { checkRound: line.round } : {}), ...(line.ref ? { threadRef: { ...line.ref, title: serverLine(threadLanguage(threadId), "server.checkWork.title") } } : {}) }), line: (threadId, key, params) => serverLine(threadLanguage(threadId), key, params), now: Date.now, timer: (run, ms) => { const timer = setTimeout(run, ms); timer.unref?.(); return () => clearTimeout(timer); }, log: (line) => console.warn(line), saved: checkWorkFile(join(DATA_DIR, "check-work.json")), turn: { ownChat: directChatOf, internal: isInternalTurn, unattended: isUnattended, routine: (threadId) => Boolean(routines?.runForThread(threadId)), awaitingTeammates: (threadId) => coordinator.awaitingTeammateThreads().has(threadId), stopped: (threadId, turnId) => personStops.stopped(threadId, turnId), guest: cloudGuestDriven, outside: startedOutside, asking: (threadId) => coordinator.awaitingAnswer(threadId) || Boolean(openPersonCard(threadId)) }, changed: (botId) => { const bot = store.bot(botId); if (bot) broadcast({ kind: "bot", bot: wireBot(bot) }); }, interrupt: (botId, threadId) => interruptDirectThread(botId, threadId, "Check before done ended"), closeCheck: (place, ran) => { if (!ran) store.deleteTask(place.botId, place.threadId); else store.setTaskClosedBy(place.botId, place.threadId, { botId: place.botId, name: store.bot(place.botId)?.name ?? "", at: Date.now() }); }, openCheck: async (worker, checker, from) => { const on = store.bot(checker?.id ?? worker.id), own = store.bot(worker.id), language = threadLanguage(from); if (!on || !own) return { error: serverLine(language, "server.checkWork.checkerRemoved") }; const selection = checker ? on.modelSelection : otherProviderSelection(selectableInstances<SelectableInstance>(await registry.describe({ reuse: { ms: ENGINE_LIST_REUSE_MS, maxAgeMs: SUGGESTION_MAX_AGE_MS, changed: () => broadcast({ kind: "config", ...configStatus() }) } })), own.modelSelection, selectionContext) ?? own.modelSelection; const opener = openerFrom(from); const task = store.createTask(on.id, serverLine(language, "server.checkWork.title"), false, undefined, { botId: own.id, name: own.name, at: Date.now() }, undefined, checker ? undefined : selection, undefined, (created) => threadStarters.set(created.threadId, opener)); if (!task) return { error: serverLine(language, "server.checkWork.couldNotStart", { checker: on.name, reason: "no thread" }) }; outsideLineage.carry(from, task.threadId); return { botId: on.id, threadId: task.threadId, model: registry.get(selection.instanceId)?.models.options.find((option) => option.id === selection.model)?.label ?? selection.model }; }, run: (botId, threadId, text, kind, settled) => startTurn(botId, text, { threadId, commsDepth: 1, onSettled: settled, ...(kind === "fix" ? { cardContinuation: true, requestMessageId: directRequestOwners.get(threadId)?.messageId } : {}) }), exists: (place) => Boolean(store.taskByThread(place.botId, place.threadId)), done: (botId, threadId, text, restarted) => { const bot = store.bot(botId); if (!bot || !store.taskByThread(botId, threadId)) return; store.patchTask(botId, threadId, { unread: true }, { turnEnd: true }); if (doneNotice.atTurnEnd({ botId, threadId, review: true, ok: true, routine: false }) === "notify" || restarted) notify(buildNotification("done", bot, threadId, text, { avatarUrl: bot.avatarUrl })); } }); store.onChange((change) => { if (change.type === "bot" || change.type === "bot.deleted") checkWork.botChanged(change.botId); });
+ bus.subscribe((event: RuntimeEvent) => { if (event.type === "turn.completed" && event.ok && event.turnId && !shouldIgnoreProviderEvent(event)) checkWork.answered(store.botByThread(event.threadId)?.id, event.threadId, event.turnId); });
+ 
+diff --git a/server/host/goal-delivery.ts b/server/host/goal-delivery.ts
+new file mode 100644
+index 0000000..d579dbb
+--- /dev/null
++++ b/server/host/goal-delivery.ts
+@@ -0,0 +1,69 @@
++// Optional, operator-declared delivery requirement for a one-on-one Goal.
++// The native host checks evidence, never the model's assertion of success.
++import { createHash } from "node:crypto";
++import { lstat, readFile, realpath } from "node:fs/promises";
++import { basename, dirname, resolve } from "node:path";
++import type { Message } from "../store.ts";
++
++const MAX_PROOF_BYTES = 16 * 1024 * 1024;
++type RecordValue = Record<string, unknown>;
++function object(value: unknown): RecordValue | undefined {
++  try {
++    const v = typeof value === "string" ? JSON.parse(value) : value;
++    return v && typeof v === "object" && !Array.isArray(v) ? v as RecordValue : undefined;
++  } catch { return undefined; }
++}
++export async function goalDeliveryEvidence(
++  goal: string, messages: readonly Message[], requestId: string, attachmentsDir: string,
++): Promise<string | null> {
++  const declarations = goal.split(/\r?\n/).filter(line => /^LIVRABLE_FINAL\s*[:=]/.test(line.trim()));
++  if (!declarations.length) return null;
++  const name = declarations[0]!.trim().replace(/^LIVRABLE_FINAL\s*[:=]\s*/, "");
++  if (declarations.length !== 1 || !/^[\p{L}\p{N}][\p{L}\p{N}_. -]{0,180}\.[\p{L}\p{N}]{1,10}$/u.test(name))
++    return "LIVRABLE_FINAL invalide : un seul nom de fichier, sans chemin.";
++  const start = messages.findIndex(m => m.id === requestId && m.role === "user");
++  if (start < 0) return "Mandat courant introuvable dans la conversation active.";
++  let verified: { sha: string; bytes: number } | undefined;
++  let attached: string | undefined;
++  for (const m of messages.slice(start + 1)) {
++    if (m.role !== "bot") continue;
++    const t = m.tool;
++    if (t && m.kind === "activity" && t.ok === true) {
++      const o = object(t.output);
++      const r = object(o?.result);
++      if (o?.ok === true && typeof r?.path === "string" && basename(r.path) === name) {
++        if (/^travail_[a-z0-9_-]+_write_file$/i.test(t.name)) {
++          verified = undefined;
++          attached = undefined;
++        }
++        if (/^travail_[a-z0-9_-]+_verify_file$/i.test(t.name)) {
++          verified = typeof r.sha256 === "string" && /^[a-f0-9]{64}$/.test(r.sha256)
++            && typeof r.bytes === "number" && Number.isSafeInteger(r.bytes)
++            && r.bytes > 0 && r.bytes <= MAX_PROOF_BYTES ? { sha: r.sha256, bytes: r.bytes } : undefined;
++          attached = undefined;
++        }
++      }
++    }
++    // attach_file publishes a native sentInTurn line; handoff previews and prose do not count.
++    if (verified && m.kind === "text" && m.sentInTurn) {
++      for (const a of m.attachments ?? []) {
++        if (a.kind === "file" && a.name === name && typeof a.path === "string"
++          && typeof a.source === "string" && basename(a.source) === name) attached = a.path;
++      }
++    }
++  }
++  if (!verified) return "Le fichier final " + name + " n’a pas de vérification native SHA-256 valide après sa dernière écriture.";
++  if (!attached) return "Le fichier final " + name + " n’a pas été joint nativement après sa vérification.";
++  try {
++    const directory = await realpath(attachmentsDir);
++    const path = resolve(attached);
++    const info = await lstat(path);
++    if (!info.isFile() || info.isSymbolicLink() || dirname(await realpath(path)) !== directory
++      || info.size !== verified.bytes || info.size > MAX_PROOF_BYTES)
++      return "La pièce jointe finale est absente, hors stockage ou de taille non conforme.";
++    const bytes = await readFile(path);
++    if (bytes.length !== verified.bytes || createHash("sha256").update(bytes).digest("hex") !== verified.sha)
++      return "La pièce jointe finale ne correspond pas à la version vérifiée.";
++    return null;
++  } catch { return "La pièce jointe finale ne peut pas être vérifiée dans le stockage natif."; }
++}
+diff --git a/server/host/goal-delivery.test.ts b/server/host/goal-delivery.test.ts
+new file mode 100644
+index 0000000..67b82b8
+--- /dev/null
++++ b/server/host/goal-delivery.test.ts
+@@ -0,0 +1,34 @@
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { createHash } from "node:crypto";
++import { mkdtemp, writeFile, rm, symlink } from "node:fs/promises";
++import { join } from "node:path";
++import { tmpdir } from "node:os";
++import { goalDeliveryEvidence } from "./goal-delivery.ts";
++import type { Message } from "../store.ts";
++
++let dir: string;
++const name = "DOSSIER.md";
++const content = Buffer.from("Dossier reçu.\n");
++const sha256 = createHash("sha256").update(content).digest("hex");
++const req = { id: "request", role: "user", kind: "text" };
++const verified = { id: "verify", role: "bot", kind: "activity", tool: { name: "travail_jefe_verify_file", ok: true, output: JSON.stringify({ ok: true, result: { path: name, bytes: content.length, sha256 } }) } };
++const written = { id: "write", role: "bot", kind: "activity", tool: { name: "travail_jefe_write_file", ok: true, output: JSON.stringify({ ok: true, result: { path: name, bytes: content.length, sha256 } }) } };
++const line = (path: string) => ({ id: "file", role: "bot", kind: "text", sentInTurn: "turn", attachments: [{ kind: "file", name, path, source: "/work/" + name }] });
++const check = (messages: unknown[], goal = "LIVRABLE_FINAL: DOSSIER.md") => goalDeliveryEvidence(goal, messages as Message[], "request", dir);
++beforeEach(async () => { dir = await mkdtemp(join(tmpdir(), "goal-proof-")); await writeFile(join(dir, name), content); });
++afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
++describe("goal delivery proof", () => {
++  it("does not change ordinary goals", async () => { expect(await check([], "Answer a question")).toBeNull(); });
++  it("rejects completion claimed in prose", async () => { expect(await check([req, { role: "bot", kind: "text", text: "Verified and attached." }])).toMatch(/vérification native/); });
++  it("rejects a verified file without delivery", async () => { expect(await check([req, verified])).toMatch(/pas été joint/); });
++  it("accepts a genuinely verified and attached file", async () => { expect(await check([req, verified, line(join(dir, name))])).toBeNull(); });
++  it("rejects a handoff preview", async () => { expect(await check([req, verified, { ...line(join(dir, name)), kind: "activity" }])).toMatch(/pas été joint/); });
++  it("rejects evidence before the current mandate", async () => { expect(await check([verified, line(join(dir, name)), req])).toMatch(/vérification native/); });
++  it("rejects a new write after the verified attachment", async () => { expect(await check([req, verified, line(join(dir, name)), written])).toMatch(/dernière écriture/); });
++  it("rejects an attachment before the latest verification", async () => { expect(await check([req, line(join(dir, name)), verified])).toMatch(/pas été joint/); });
++  it("rejects an incorrect hash despite the same byte count", async () => { await writeFile(join(dir, name), Buffer.alloc(content.length, 65)); expect(await check([req, verified, line(join(dir, name))])).toMatch(/ne correspond pas/); });
++  it("rejects missing evidence file", async () => { expect(await check([req, verified, line(join(dir, "absent.md"))])).toMatch(/ne peut pas être vérifiée/); });
++  it("rejects symbolic links", async () => { const p = join(dir, "link.md"); await symlink(join(dir, name), p); expect(await check([req, verified, line(p)])).toMatch(/hors stockage/); });
++  it("rejects ambiguous declarations", async () => { expect(await check([req], "LIVRABLE_FINAL: DOSSIER.md\nLIVRABLE_FINAL: AUTRE.md")).toMatch(/invalide/); });
++  it("rejects paths in declaration", async () => { expect(await check([req], "LIVRABLE_FINAL: ../DOSSIER.md")).toMatch(/invalide/); });
++});
